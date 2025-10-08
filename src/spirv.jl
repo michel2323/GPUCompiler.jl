@@ -421,6 +421,7 @@ function legalize_int128!(mod::LLVM.Module)
 
                 elseif inst isa LLVM.ICmpInst
                     # ICmp with i128 operands -> ICmp with i64 operands
+                    # Note: by the time we process this, operands may already be legalized
                     ops = collect(operands(inst))
                     if any(op -> value_type(op) == i128, ops)
                         @safe_debug "  Converting i128 comparison to i64 comparison"
@@ -430,8 +431,7 @@ function legalize_int128!(mod::LLVM.Module)
                         replace_uses!(inst, new_cmp)
                         erase!(inst)
                         changed = true
-                    else
-                        @safe_debug "  ICmpInst in worklist but no i128 operands found"
+                    # else: operands were already legalized by earlier instructions, nothing to do
                     end
 
                 else
