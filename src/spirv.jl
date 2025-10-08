@@ -88,8 +88,12 @@ function validate_ir(job::CompilerJob{SPIRVCompilerTarget}, mod::LLVM.Module)
     end
 
     # SPIR-V never supports 128-bit integers, but we have a legalization pass
-    # Only check this in strict mode for debugging
-    # append!(errors, check_ir_values(mod, LLVM.IntType(128)))
+    # Warn if 128-bit integers are detected (they will be legalized to 64-bit)
+    i128_uses = check_ir_values(mod, LLVM.IntType(128))
+    if !isempty(i128_uses)
+        @safe_warn "Found 128-bit integer operations in SPIR-V kernel; these will be legalized to 64-bit integers, which may cause precision loss or incorrect results for values outside the Int64 range. Use JULIA_DEBUG=GPUCompiler for more details."
+
+    end
 
     return errors
 end
@@ -323,13 +327,20 @@ function legalize_int128!(mod::LLVM.Module)
             end
         end
 
+        if !isempty(worklist)
+            @safe_debug "Legalizing $(length(worklist)) i128 instruction(s) in function $(LLVM.name(f))"
+        end
+
         # Process instructions that need legalization
         @dispose builder=IRBuilder() begin
             for inst in worklist
                 position!(builder, inst)
 
+                @safe_debug "Legalizing i128 instruction: $(string(inst))"
+
                 # Handle different instruction types
                 if inst isa LLVM.LoadInst && value_type(inst) == i128
+                    @safe_debug "  Converting i128 load to i64 (low bits only)"
                     # Load i128 -> Load {i64, i64}
                     ptr = operands(inst)[1]
                     new_ptr = bitcast!(builder, ptr, LLVM.PointerType(i128_replacement))
@@ -345,6 +356,7 @@ function legalize_int128!(mod::LLVM.Module)
                 elseif inst isa LLVM.StoreInst
                     val, ptr = operands(inst)
                     if value_type(val) == i128
+                        @safe_debug "  Converting i128 store to i64 (high bits zeroed)"
                         # Store i128 -> Store {i64, i64}
                         # Create a struct with val in low part, 0 in high part
                         undef_struct = undef_value(i128_replacement)
@@ -359,6 +371,7 @@ function legalize_int128!(mod::LLVM.Module)
                     end
 
                 elseif inst isa LLVM.TruncInst && value_type(inst) == i128
+                    @safe_debug "  Converting truncation to i128 -> truncation to i64"
                     # Truncation to i128 - just use the source value truncated to i64
                     src = operands(inst)[1]
                     new_trunc = trunc!(builder, src, i64)
@@ -367,6 +380,7 @@ function legalize_int128!(mod::LLVM.Module)
                     changed = true
 
                 elseif inst isa LLVM.ZExtInst && value_type(inst) == i128
+                    @safe_debug "  Converting zero extension to i128 -> zero extension to i64"
                     # Zero extension to i128 - just extend to i64 instead
                     src = operands(inst)[1]
                     new_zext = zext!(builder, src, i64)
@@ -375,12 +389,53 @@ function legalize_int128!(mod::LLVM.Module)
                     changed = true
 
                 elseif inst isa LLVM.SExtInst && value_type(inst) == i128
+                    @safe_debug "  Converting sign extension to i128 -> sign extension to i64"
                     # Sign extension to i128 - just extend to i64 instead
                     src = operands(inst)[1]
                     new_sext = sext!(builder, src, i64)
                     replace_uses!(inst, new_sext)
                     erase!(inst)
                     changed = true
+
+                elseif inst isa LLVM.AddInst && value_type(inst) == i128
+                    @safe_debug "  Converting i128 addition to i64 addition (may overflow)"
+                    # Add i128 -> Add i64 (truncate operands, result may overflow)
+                    ops = operands(inst)
+                    lhs = value_type(ops[1]) == i128 ? trunc!(builder, ops[1], i64) : ops[1]
+                    rhs = value_type(ops[2]) == i128 ? trunc!(builder, ops[2], i64) : ops[2]
+                    new_add = add!(builder, lhs, rhs)
+                    replace_uses!(inst, new_add)
+                    erase!(inst)
+                    changed = true
+
+                elseif inst isa LLVM.MulInst && value_type(inst) == i128
+                    @safe_debug "  Converting i128 multiplication to i64 multiplication (may overflow)"
+                    # Mul i128 -> Mul i64 (truncate operands, result may overflow)
+                    ops = operands(inst)
+                    lhs = value_type(ops[1]) == i128 ? trunc!(builder, ops[1], i64) : ops[1]
+                    rhs = value_type(ops[2]) == i128 ? trunc!(builder, ops[2], i64) : ops[2]
+                    new_mul = mul!(builder, lhs, rhs)
+                    replace_uses!(inst, new_mul)
+                    erase!(inst)
+                    changed = true
+
+                elseif inst isa LLVM.ICmpInst
+                    # ICmp with i128 operands -> ICmp with i64 operands
+                    ops = collect(operands(inst))
+                    if any(op -> value_type(op) == i128, ops)
+                        @safe_debug "  Converting i128 comparison to i64 comparison"
+                        lhs = value_type(ops[1]) == i128 ? trunc!(builder, ops[1], i64) : ops[1]
+                        rhs = value_type(ops[2]) == i128 ? trunc!(builder, ops[2], i64) : ops[2]
+                        new_cmp = icmp!(builder, LLVM.predicate(inst), lhs, rhs)
+                        replace_uses!(inst, new_cmp)
+                        erase!(inst)
+                        changed = true
+                    else
+                        @safe_debug "  ICmpInst in worklist but no i128 operands found"
+                    end
+
+                else
+                    @safe_debug "  Warning: Unhandled i128 instruction type: $(typeof(inst))"
                 end
             end
         end
