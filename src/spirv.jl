@@ -398,37 +398,143 @@ function legalize_int128!(mod::LLVM.Module)
                     changed = true
 
                 elseif inst isa LLVM.AddInst && value_type(inst) == i128
-                    @safe_debug "  Converting i128 addition to i64 addition (may overflow)"
-                    # Add i128 -> Add i64 (truncate operands, result may overflow)
+                    @safe_debug "  Converting i128 addition with full 128-bit precision"
+                    # Add i128 -> split into low/high 64-bit adds with carry propagation
                     ops = operands(inst)
-                    lhs = value_type(ops[1]) == i128 ? trunc!(builder, ops[1], i64) : ops[1]
-                    rhs = value_type(ops[2]) == i128 ? trunc!(builder, ops[2], i64) : ops[2]
-                    new_add = add!(builder, lhs, rhs)
-                    replace_uses!(inst, new_add)
+                    lhs_val = ops[1]
+                    rhs_val = ops[2]
+
+                    # Split operands into {low, high} pairs
+                    (lhs_lo, lhs_hi) = split_i128(builder, lhs_val, i128_replacement, i64)
+                    (rhs_lo, rhs_hi) = split_i128(builder, rhs_val, i128_replacement, i64)
+
+                    # Add low parts
+                    sum_lo = add!(builder, lhs_lo, rhs_lo)
+
+                    # Detect carry: carry = (sum_lo < lhs_lo) using unsigned comparison
+                    carry = icmp!(builder, LLVM.API.LLVMIntULT, sum_lo, lhs_lo)
+                    carry_ext = zext!(builder, carry, i64)
+
+                    # Add high parts with carry
+                    sum_hi_temp = add!(builder, lhs_hi, rhs_hi)
+                    sum_hi = add!(builder, sum_hi_temp, carry_ext)
+
+                    # Combine back to i128
+                    result = combine_to_i128(builder, sum_lo, sum_hi, i128)
+
+                    replace_uses!(inst, result)
                     erase!(inst)
                     changed = true
 
                 elseif inst isa LLVM.MulInst && value_type(inst) == i128
-                    @safe_debug "  Converting i128 multiplication to i64 multiplication (may overflow)"
-                    # Mul i128 -> Mul i64 (truncate operands, result may overflow)
+                    @safe_debug "  Converting i128 multiplication with full 128-bit precision"
+                    # Mul i128*i128 -> i128 using partial products
+                    # Result = (a_lo + a_hi*2^64) * (b_lo + b_hi*2^64)
+                    #        = a_lo*b_lo + (a_lo*b_hi + a_hi*b_lo)*2^64 + a_hi*b_hi*2^128
+                    # We only keep the low 128 bits, so drop the 2^128 term
                     ops = operands(inst)
-                    lhs = value_type(ops[1]) == i128 ? trunc!(builder, ops[1], i64) : ops[1]
-                    rhs = value_type(ops[2]) == i128 ? trunc!(builder, ops[2], i64) : ops[2]
-                    new_mul = mul!(builder, lhs, rhs)
-                    replace_uses!(inst, new_mul)
+                    lhs_val = ops[1]
+                    rhs_val = ops[2]
+
+                    # Split operands
+                    (a_lo, a_hi) = split_i128(builder, lhs_val, i128_replacement, i64)
+                    (b_lo, b_hi) = split_i128(builder, rhs_val, i128_replacement, i64)
+
+                    # Compute a_lo * b_lo (low 64 bits go to result_lo)
+                    prod_lo_lo = mul!(builder, a_lo, b_lo)
+
+                    # Compute high 64 bits of a_lo * b_lo using mulhi
+                    # We need to extend to 128-bit, multiply, and extract high bits
+                    a_lo_ext = zext!(builder, a_lo, i128)
+                    b_lo_ext = zext!(builder, b_lo, i128)
+                    prod_lo_full = mul!(builder, a_lo_ext, b_lo_ext)
+                    shift_64 = LLVM.ConstantInt(i128, 64)
+                    prod_lo_hi_128 = lshr!(builder, prod_lo_full, shift_64)
+                    prod_lo_hi = trunc!(builder, prod_lo_hi_128, i64)
+
+                    # Compute a_lo * b_hi (contributes to high 64 bits)
+                    prod_cross1 = mul!(builder, a_lo, b_hi)
+
+                    # Compute a_hi * b_lo (contributes to high 64 bits)
+                    prod_cross2 = mul!(builder, a_hi, b_lo)
+
+                    # Sum up high parts
+                    result_hi_temp1 = add!(builder, prod_lo_hi, prod_cross1)
+                    result_hi = add!(builder, result_hi_temp1, prod_cross2)
+
+                    # Combine to i128
+                    result = combine_to_i128(builder, prod_lo_lo, result_hi, i128)
+
+                    replace_uses!(inst, result)
                     erase!(inst)
                     changed = true
 
                 elseif inst isa LLVM.ICmpInst
-                    # ICmp with i128 operands -> ICmp with i64 operands
+                    # ICmp with i128 operands -> proper comparison considering both high and low parts
                     # Note: by the time we process this, operands may already be legalized
                     ops = collect(operands(inst))
                     if any(op -> value_type(op) == i128, ops)
-                        @safe_debug "  Converting i128 comparison to i64 comparison"
-                        lhs = value_type(ops[1]) == i128 ? trunc!(builder, ops[1], i64) : ops[1]
-                        rhs = value_type(ops[2]) == i128 ? trunc!(builder, ops[2], i64) : ops[2]
-                        new_cmp = icmp!(builder, LLVM.predicate(inst), lhs, rhs)
-                        replace_uses!(inst, new_cmp)
+                        pred = LLVM.predicate(inst)
+                        @safe_debug "  Converting i128 comparison (predicate: $pred) with full 128-bit precision"
+
+                        lhs_val = ops[1]
+                        rhs_val = ops[2]
+
+                        # Split operands
+                        (lhs_lo, lhs_hi) = split_i128(builder, lhs_val, i128_replacement, i64)
+                        (rhs_lo, rhs_hi) = split_i128(builder, rhs_val, i128_replacement, i64)
+
+                        # Compare based on predicate
+                        # For proper i128 comparison: first compare high parts, if equal compare low parts
+                        result = if pred == LLVM.API.LLVMIntEQ
+                            # Equal: both high and low must be equal
+                            hi_eq = icmp!(builder, LLVM.API.LLVMIntEQ, lhs_hi, rhs_hi)
+                            lo_eq = icmp!(builder, LLVM.API.LLVMIntEQ, lhs_lo, rhs_lo)
+                            and!(builder, hi_eq, lo_eq)
+
+                        elseif pred == LLVM.API.LLVMIntNE
+                            # Not equal: high or low differs
+                            hi_ne = icmp!(builder, LLVM.API.LLVMIntNE, lhs_hi, rhs_hi)
+                            lo_ne = icmp!(builder, LLVM.API.LLVMIntNE, lhs_lo, rhs_lo)
+                            or!(builder, hi_ne, lo_ne)
+
+                        elseif pred == LLVM.API.LLVMIntULT || pred == LLVM.API.LLVMIntSLT
+                            # Less than: (hi < rhs_hi) || (hi == rhs_hi && lo < rhs_lo)
+                            hi_lt = icmp!(builder, pred, lhs_hi, rhs_hi)
+                            hi_eq = icmp!(builder, LLVM.API.LLVMIntEQ, lhs_hi, rhs_hi)
+                            lo_lt = icmp!(builder, pred, lhs_lo, rhs_lo)
+                            lo_cond = and!(builder, hi_eq, lo_lt)
+                            or!(builder, hi_lt, lo_cond)
+
+                        elseif pred == LLVM.API.LLVMIntULE || pred == LLVM.API.LLVMIntSLE
+                            # Less or equal: (hi < rhs_hi) || (hi == rhs_hi && lo <= rhs_lo)
+                            hi_lt = icmp!(builder, pred == LLVM.API.LLVMIntULE ? LLVM.API.LLVMIntULT : LLVM.API.LLVMIntSLT, lhs_hi, rhs_hi)
+                            hi_eq = icmp!(builder, LLVM.API.LLVMIntEQ, lhs_hi, rhs_hi)
+                            lo_le = icmp!(builder, pred, lhs_lo, rhs_lo)
+                            lo_cond = and!(builder, hi_eq, lo_le)
+                            or!(builder, hi_lt, lo_cond)
+
+                        elseif pred == LLVM.API.LLVMIntUGT || pred == LLVM.API.LLVMIntSGT
+                            # Greater than: (hi > rhs_hi) || (hi == rhs_hi && lo > rhs_lo)
+                            hi_gt = icmp!(builder, pred, lhs_hi, rhs_hi)
+                            hi_eq = icmp!(builder, LLVM.API.LLVMIntEQ, lhs_hi, rhs_hi)
+                            lo_gt = icmp!(builder, pred, lhs_lo, rhs_lo)
+                            lo_cond = and!(builder, hi_eq, lo_gt)
+                            or!(builder, hi_gt, lo_cond)
+
+                        elseif pred == LLVM.API.LLVMIntUGE || pred == LLVM.API.LLVMIntSGE
+                            # Greater or equal: (hi > rhs_hi) || (hi == rhs_hi && lo >= rhs_lo)
+                            hi_gt = icmp!(builder, pred == LLVM.API.LLVMIntUGE ? LLVM.API.LLVMIntUGT : LLVM.API.LLVMIntSGT, lhs_hi, rhs_hi)
+                            hi_eq = icmp!(builder, LLVM.API.LLVMIntEQ, lhs_hi, rhs_hi)
+                            lo_ge = icmp!(builder, pred, lhs_lo, rhs_lo)
+                            lo_cond = and!(builder, hi_eq, lo_ge)
+                            or!(builder, hi_gt, lo_cond)
+                        else
+                            @safe_debug "    Unsupported comparison predicate: $pred, using low bits only"
+                            icmp!(builder, pred, lhs_lo, rhs_lo)
+                        end
+
+                        replace_uses!(inst, result)
                         erase!(inst)
                         changed = true
                     # else: operands were already legalized by earlier instructions, nothing to do
@@ -443,6 +549,42 @@ function legalize_int128!(mod::LLVM.Module)
 
     end
     return changed
+end
+
+# Helper: Split i128 value into {low64, high64} pair
+function split_i128(builder, val, i128_replacement, i64)
+    if value_type(val) != LLVM.IntType(128)
+        # Not i128, treat as i64 with high part = 0
+        zero_i64 = LLVM.ConstantInt(i64, 0)
+        return (val, zero_i64)
+    end
+
+    # Extract low 64 bits
+    lo = trunc!(builder, val, i64)
+
+    # Extract high 64 bits: shift right by 64 and truncate
+    shift_amount = LLVM.ConstantInt(LLVM.IntType(128), 64)
+    shifted = lshr!(builder, val, shift_amount)
+    hi = trunc!(builder, shifted, i64)
+
+    return (lo, hi)
+end
+
+# Helper: Combine {low64, high64} pair into i128 value
+function combine_to_i128(builder, lo, hi, i128)
+    i64 = LLVM.IntType(64)
+
+    # Zero-extend low part to i128
+    lo_ext = zext!(builder, lo, i128)
+
+    # Zero-extend high part to i128 and shift left by 64
+    hi_ext = zext!(builder, hi, i128)
+    shift_amount = LLVM.ConstantInt(i128, 64)
+    hi_shifted = shl!(builder, hi_ext, shift_amount)
+
+    # Combine with OR
+    result = or!(builder, lo_ext, hi_shifted)
+    return result
 end
 
 # wrap byval pointers in a single-value struct
